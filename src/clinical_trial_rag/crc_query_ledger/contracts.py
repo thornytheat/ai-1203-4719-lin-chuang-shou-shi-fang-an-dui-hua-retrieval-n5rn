@@ -4,6 +4,15 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+class LedgerPersistenceError(RuntimeError):
+    """Raised after bounded retries when a receipt cannot be durably appended."""
+
+    def __init__(self, message: str, *, attempts: int, last_error: BaseException | None = None) -> None:
+        self.attempts = attempts
+        self.last_error = last_error
+        super().__init__(message)
+
+
 @dataclass(frozen=True)
 class QueryReceiptRecord:
     receipt_id: str
@@ -32,6 +41,7 @@ class QueryReceiptRecord:
     prev_receipt_sha256: str = ""
     receipt_sha256: str = ""
     recorded_at_utc: str = ""
+    itemized_payload: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -61,6 +71,7 @@ class QueryReceiptRecord:
             "prev_receipt_sha256": self.prev_receipt_sha256,
             "receipt_sha256": self.receipt_sha256,
             "recorded_at_utc": self.recorded_at_utc,
+            "itemized": self.itemized_payload,
         }
 
 

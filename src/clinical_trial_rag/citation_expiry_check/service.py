@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from clinical_trial_rag.blinded_role_guard import BlindedRoleGuardService
 from clinical_trial_rag.eligibility_retriever import RetrievalOutcome
@@ -265,6 +265,70 @@ class CitationExpiryCheckService:
 
     def get_session_pins(self, session_id: str) -> tuple[SessionCitationPin, ...]:
         return tuple(self._session_pins.get(session_id, ()))
+
+    def rollback_turn_pins(self, session_id: str, turn_no: int) -> int:
+        """Drop citation pins belonging to a turn whose receipt was never written.
+
+        Pins are session state used by later turns to detect citation drift; a
+        failed round must not leave pins that would make subsequent follow-ups
+        treat undelivered clauses as previously delivered evidence.
+        """
+        pins = self._session_pins.get(session_id)
+        if not pins:
+            return 0
+        remaining = [pin for pin in pins if pin.turn_no != turn_no]
+        removed = len(pins) - len(remaining)
+        if remaining:
+            self._session_pins[session_id] = remaining
+        else:
+            self._session_pins.pop(session_id, None)
+        return removed
+
+    def record_citation_pins(
+        self,
+        session_id: str,
+        turn_no: int,
+        protocol_id: str,
+        site_id: str,
+        user_id: str,
+        revision_digest: str,
+        acl_digest: str,
+        config_hash: str,
+        citations: Sequence[Any],
+    ) -> int:
+        """Pin exactly the citations that were actually delivered in a turn.
+
+        Used for itemized answers whose per-item evidence may extend beyond the
+        aggregate retrieval top-k.  Existing ``(amendment_id, clause_id)`` pins
+        are deduplicated; returns the number of newly added pins.
+        """
+        pins = self._session_pins.setdefault(session_id, [])
+        existing_keys = {(pin.protocol_id, pin.amendment_id, pin.clause_id) for pin in pins}
+        added = 0
+        for citation in citations:
+            key = (protocol_id, str(citation.amendment_id), str(citation.clause_id))
+            if key in existing_keys:
+                continue
+            pins.append(
+                SessionCitationPin(
+                    session_id=session_id,
+                    turn_no=turn_no,
+                    protocol_id=protocol_id,
+                    site_id=site_id,
+                    user_id=user_id,
+                    amendment_id=str(citation.amendment_id),
+                    clause_id=str(citation.clause_id),
+                    text_sha256=str(getattr(citation, "text_sha256", "")),
+                    blinded_tier=str(getattr(citation, "blinded_tier", "")),
+                    revision_digest=revision_digest,
+                    acl_digest=acl_digest,
+                    config_hash=config_hash,
+                    code_version=self.code_version,
+                )
+            )
+            existing_keys.add(key)
+            added += 1
+        return added
 
     def cache_size(self) -> int:
         return len(self._retrieval_cache)

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import threading
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from .answer_delivery_gate import AnswerDeliveryGateService
 from .blinded_role_guard import (
     BlindedRoleGuardService,
     BlindedTier,
@@ -13,11 +16,13 @@ from .blinded_role_guard import (
 )
 from .citation_expiry_check import CitationExpiryCheckService
 from .config import RuntimeConfig
-from .crc_query_ledger import CrcQueryLedgerService, LedgerExportSummary
+from .crc_query_ledger import CrcQueryLedgerService, LedgerExportSummary, LedgerPersistenceError
 from .dialog_coref_tracker import DialogCorefTrackerService
+from .dialog_coref_tracker.contracts import ResolvedDialogQuery
 from .eligibility_retriever import EligibilityRetrieverService
-from .evidence_brief_builder import EvidenceBriefBuilderService
+from .evidence_brief_builder import CitationItem, EvidenceBriefBuilderService
 from .protocol_amend_vault import ProtocolAmendVaultService, normalize_to_utc
+from .screening_item_planner import ItemEvaluation, ScreeningItemPlannerService
 
 
 class ClinicalTrialRagPipeline:
@@ -42,6 +47,28 @@ class ClinicalTrialRagPipeline:
         )
         self.brief_builder = EvidenceBriefBuilderService(policy=config.calibration_policy)
         self.ledger = CrcQueryLedgerService(db_path=db_path)
+        self.item_planner = ScreeningItemPlannerService()
+        self.delivery_gate = AnswerDeliveryGateService(
+            role_guard=self.role_guard,
+            amend_vault=self.amend_vault,
+        )
+        # Serialize turns within one session so turn numbering and the
+        # resolve->persist->commit/rollback lifecycle stay deterministic under
+        # the threaded HTTP server.  Different sessions remain fully concurrent.
+        self._session_locks: dict[str, threading.Lock] = {}
+        self._session_locks_guard = threading.Lock()
+        # Test/ops seam: invoked immediately before the delivery ACL recheck.
+        # A handler can use it to inject a concurrent grant revocation and prove
+        # the gate strips clauses that lost authorization mid-flight.
+        self.pre_delivery_gate_hook: Callable[[], None] | None = None
+
+    def _session_lock(self, session_id: str) -> threading.Lock:
+        with self._session_locks_guard:
+            lock = self._session_locks.get(session_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._session_locks[session_id] = lock
+            return lock
 
     def load_sample_directory(self, sample_dir: str | Path) -> dict[str, Any]:
         base = Path(sample_dir)
@@ -63,6 +90,92 @@ class ClinicalTrialRagPipeline:
             "referential_integrity": integrity.to_dict(),
         }
 
+    def _build_itemized_answer(
+        self,
+        *,
+        session_id: str,
+        turn_no: int,
+        raw_query: str,
+        resolved: Any,
+        protocol_id: str,
+        site_id: str,
+        user_id: str,
+        as_of_utc: str,
+        expiry_report: Any,
+    ) -> tuple[Any, list[ItemEvaluation]]:
+        """Decompose the utterance and evaluate every screening item independently."""
+        planned_items = self.item_planner.plan(raw_query, resolved)
+        # Per-item briefs must not re-attach the turn-level expired-citation notice;
+        # the aggregate brief owns the session expiry narrative.
+        item_expiry = replace(
+            expiry_report,
+            expired_citations=(),
+            invalidation_reasons=(),
+            cache_hit=False,
+        )
+        evaluations: list[ItemEvaluation] = []
+        for planned in planned_items:
+            sub_resolved = ResolvedDialogQuery(
+                session_id=session_id,
+                turn_no=turn_no,
+                raw_query=planned.sub_query,
+                rewritten_query=planned.sub_query,
+                token_spans=(),
+                mentions=(),
+                resolutions=(),
+                active_context_terms=(),
+            )
+            item_outcome = self.retriever.retrieve(
+                protocol_id=protocol_id,
+                site_id=site_id,
+                user_id=user_id,
+                as_of_timestamp=as_of_utc,
+                resolved_query=sub_resolved,
+            )
+            item_brief = self.brief_builder.build_brief(
+                session_id=session_id,
+                turn_no=turn_no,
+                raw_query=planned.sub_query,
+                outcome=item_outcome,
+                expiry_report=item_expiry,
+            )
+            evaluations.append(
+                ItemEvaluation(planned=planned, brief=item_brief, outcome=item_outcome)
+            )
+
+        items = [
+            self.item_planner.build_item(evaluation, raw_query=raw_query)
+            for evaluation in evaluations
+        ]
+        notes: list[str] = []
+        if len(planned_items) > 1:
+            notes.append(
+                f"依据顿号/并列连接与指标锚点把一句话拆为 {len(planned_items)} 个筛选分项，"
+                "各分项独立检索、校准与前提核验；可核实项先行交付，需补前提的分项随答复暂缓并给出理由。"
+            )
+        if any(planned.fallback for planned in planned_items):
+            notes.append("存在未命中独立指标锚点的分项，已使用多轮指代消解改写后的整句进行检索。")
+        answer = self.item_planner.finalize_answer(
+            session_id=session_id,
+            turn_no=turn_no,
+            items=items,
+            planning_notes=notes,
+        )
+        return answer, evaluations
+
+    @staticmethod
+    def _citation_refs_from_dicts(citation_dicts: Any) -> tuple[CitationItem, ...]:
+        refs: list[CitationItem] = []
+        for citation in citation_dicts:
+            if isinstance(citation, CitationItem):
+                refs.append(citation)
+                continue
+            try:
+                refs.append(CitationItem(**dict(citation)))
+            except TypeError:
+                continue
+        return tuple(refs)
+
     def ask_turn(
         self,
         session_id: str,
@@ -71,63 +184,174 @@ class ClinicalTrialRagPipeline:
         user_id: str,
         query: str,
         asked_at: str,
+        itemize: bool = True,
     ) -> dict[str, Any]:
         as_of_utc, _ = normalize_to_utc(asked_at)
-        resolved = self.coref_tracker.resolve_turn(
-            session_id=session_id,
-            raw_query=query,
-            asked_at_utc=as_of_utc,
-            default_protocol_id=protocol_id,
-        )
-        expiry_report, cached_outcome = self.expiry_checker.inspect_and_lookup_cache(
-            session_id=session_id,
-            protocol_id=protocol_id,
-            site_id=site_id,
-            user_id=user_id,
-            as_of_timestamp=as_of_utc,
-            rewritten_query=resolved.rewritten_query,
-            config_hash=self.config.config_hash,
-        )
-        if cached_outcome is not None:
-            outcome = cached_outcome
-        else:
-            outcome = self.retriever.retrieve(
-                protocol_id=protocol_id,
-                site_id=site_id,
-                user_id=user_id,
-                as_of_timestamp=as_of_utc,
-                resolved_query=resolved,
-            )
-            self.expiry_checker.record_retrieval_and_pins(
+        with self._session_lock(session_id):
+            # resolve_turn reserves the next turn number and records a draft in
+            # dialog history.  It is committed implicitly only after the receipt
+            # is durable; on terminal ledger failure discard_turn rewinds it.
+            resolved = self.coref_tracker.resolve_turn(
                 session_id=session_id,
-                turn_no=resolved.turn_no,
-                rewritten_query=resolved.rewritten_query,
-                config_hash=self.config.config_hash,
-                outcome=outcome,
+                raw_query=query,
+                asked_at_utc=as_of_utc,
+                default_protocol_id=protocol_id,
             )
+            try:
+                expiry_report, cached_outcome = self.expiry_checker.inspect_and_lookup_cache(
+                    session_id=session_id,
+                    protocol_id=protocol_id,
+                    site_id=site_id,
+                    user_id=user_id,
+                    as_of_timestamp=as_of_utc,
+                    rewritten_query=resolved.rewritten_query,
+                    config_hash=self.config.config_hash,
+                )
+                if cached_outcome is not None:
+                    outcome = cached_outcome
+                else:
+                    outcome = self.retriever.retrieve(
+                        protocol_id=protocol_id,
+                        site_id=site_id,
+                        user_id=user_id,
+                        as_of_timestamp=as_of_utc,
+                        resolved_query=resolved,
+                    )
+                    self.expiry_checker.record_retrieval_and_pins(
+                        session_id=session_id,
+                        turn_no=resolved.turn_no,
+                        rewritten_query=resolved.rewritten_query,
+                        config_hash=self.config.config_hash,
+                        outcome=outcome,
+                    )
 
-        brief = self.brief_builder.build_brief(
-            session_id=session_id,
-            turn_no=resolved.turn_no,
-            raw_query=query,
-            outcome=outcome,
-            expiry_report=expiry_report,
-        )
-        receipt = self.ledger.append_receipt(
-            brief=brief,
-            expiry_report=expiry_report,
-            raw_query=query,
-            rewritten_query=resolved.rewritten_query,
-            config_hash=self.config.config_hash,
-            code_version=self.config.code_version,
-        )
-        return {
-            "receipt_id": receipt.receipt_id,
-            "resolved_query": resolved.to_dict(),
-            "expiry_report": expiry_report.to_dict(),
-            "retrieval": outcome.to_dict(),
-            "brief": brief.to_dict(),
-        }
+                brief = self.brief_builder.build_brief(
+                    session_id=session_id,
+                    turn_no=resolved.turn_no,
+                    raw_query=query,
+                    outcome=outcome,
+                    expiry_report=expiry_report,
+                )
+
+                itemized_answer = None
+                evaluations: list[ItemEvaluation] = []
+                if itemize:
+                    itemized_answer, evaluations = self._build_itemized_answer(
+                        session_id=session_id,
+                        turn_no=resolved.turn_no,
+                        raw_query=query,
+                        resolved=resolved,
+                        protocol_id=protocol_id,
+                        site_id=site_id,
+                        user_id=user_id,
+                        as_of_utc=as_of_utc,
+                        expiry_report=expiry_report,
+                    )
+
+                # Every clause that can reach the wire must pass the live ACL
+                # recheck at the delivery boundary (covers retrieval/revocation
+                # concurrency and the aggregate retrieval block too).
+                evidence_refs: list[Any] = list(outcome.hits)
+                evidence_refs.extend(brief.citations)
+                for evaluation in evaluations:
+                    evidence_refs.extend(evaluation.brief.citations)
+
+                if self.pre_delivery_gate_hook is not None:
+                    self.pre_delivery_gate_hook()
+
+                gate_report = self.delivery_gate.verify(
+                    session_id=session_id,
+                    turn_no=resolved.turn_no,
+                    protocol_id=protocol_id,
+                    site_id=site_id,
+                    user_id=user_id,
+                    as_of_utc=as_of_utc,
+                    acl_digest_before=outcome.acl_digest,
+                    evidence_refs=evidence_refs,
+                )
+
+                brief = self.delivery_gate.sanitize_brief(brief, gate_report)
+                if gate_report.quarantined:
+                    allowed_keys = gate_report.allowed_keys
+                    safe_outcome = replace(
+                        outcome,
+                        hits=tuple(
+                            hit
+                            for hit in outcome.hits
+                            if (hit.amendment_id, hit.clause_id) in allowed_keys
+                        ),
+                        acl_digest=gate_report.acl_digest_after,
+                    )
+                else:
+                    safe_outcome = outcome
+
+                itemized_payload: dict[str, Any] | None = None
+                if itemized_answer is not None:
+                    itemized_answer = self.item_planner.apply_delivery_gate(
+                        itemized_answer,
+                        gate_report.allowed_keys,
+                        gate_report.quarantine_map,
+                    )
+                    itemized_payload = itemized_answer.to_dict()
+                    # Persist the delivery-boundary decision with the checklist so
+                    # the ledger can explain any concurrent-access holds.
+                    itemized_payload["delivery_gate"] = gate_report.to_dict()
+                    delivered_refs: list[CitationItem] = []
+                    for item in itemized_answer.items:
+                        delivered_refs.extend(self._citation_refs_from_dicts(item.citations))
+                    if delivered_refs:
+                        self.expiry_checker.record_citation_pins(
+                            session_id=session_id,
+                            turn_no=resolved.turn_no,
+                            protocol_id=protocol_id,
+                            site_id=site_id,
+                            user_id=user_id,
+                            revision_digest=safe_outcome.revision_digest,
+                            acl_digest=safe_outcome.acl_digest,
+                            config_hash=self.config.config_hash,
+                            citations=delivered_refs,
+                        )
+
+                # Durable receipt with bounded retry.  Only a successfully
+                # appended receipt lets this draft turn remain in dialog history;
+                # the outer handler rewinds the draft on terminal failure.
+                receipt, persistence = self.ledger.append_receipt_with_retry(
+                    brief=brief,
+                    expiry_report=expiry_report,
+                    raw_query=query,
+                    rewritten_query=resolved.rewritten_query,
+                    config_hash=self.config.config_hash,
+                    code_version=self.config.code_version,
+                    itemized_payload=itemized_payload,
+                )
+
+                return {
+                    "receipt_id": receipt.receipt_id,
+                    "session_id": session_id,
+                    "turn_no": resolved.turn_no,
+                    "resolved_query": resolved.to_dict(),
+                    "expiry_report": expiry_report.to_dict(),
+                    "retrieval": safe_outcome.to_dict(),
+                    "brief": brief.to_dict(),
+                    "itemized": itemized_payload,
+                    "itemized_answer": itemized_payload,
+                    "items": itemized_payload["items"] if itemized_payload is not None else None,
+                    "delivery_gate": gate_report.to_dict(),
+                    "ledger_persistence": persistence,
+                }
+            except LedgerPersistenceError:
+                # Retries exhausted: this round was never written.  Rewind the
+                # dialog draft and its citation pins so a later follow-up cannot
+                # resolve against a turn that has no ledger receipt.
+                self.coref_tracker.discard_turn(session_id, resolved.turn_no)
+                self.expiry_checker.rollback_turn_pins(session_id, resolved.turn_no)
+                raise
+            except Exception:
+                # Any other failure after reserving the turn must likewise not
+                # leave an unpersisted round as the basis for future questions.
+                self.coref_tracker.discard_turn(session_id, resolved.turn_no)
+                self.expiry_checker.rollback_turn_pins(session_id, resolved.turn_no)
+                raise
 
     def replay_sample_sessions(self, sessions_file: str | Path) -> list[dict[str, Any]]:
         with Path(sessions_file).open("r", encoding="utf-8") as handle:

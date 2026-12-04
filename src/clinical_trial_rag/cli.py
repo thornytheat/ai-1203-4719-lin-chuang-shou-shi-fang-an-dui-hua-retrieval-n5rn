@@ -92,6 +92,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "calibrated_confidence": item["brief"]["calibrated_confidence"],
                     "expired_citations": item["expiry_report"]["expired_citations"],
                     "cited_clauses": [c["clause_id"] for c in item["brief"]["citations"]],
+                    "itemized_release_mode": (
+                        item["itemized"]["release_mode"] if item.get("itemized") else None
+                    ),
+                    "itemized_released": (
+                        item["itemized"]["released_count"] if item.get("itemized") else None
+                    ),
+                    "itemized_held": (
+                        item["itemized"]["held_count"] if item.get("itemized") else None
+                    ),
+                    "itemized_items": [
+                        {
+                            "item_id": it["item_id"],
+                            "label": it["label"],
+                            "status": it["status"],
+                            "release_decision": it["release_decision"],
+                            "reason_code": it["reason_code"],
+                            "clause_ids": [c["clause_id"] for c in it["citations"]],
+                        }
+                        for it in (item["itemized"]["items"] if item.get("itemized") else [])
+                    ],
                 }
                 for item in turns
             ],

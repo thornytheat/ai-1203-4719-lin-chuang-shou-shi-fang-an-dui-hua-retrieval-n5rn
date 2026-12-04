@@ -12,6 +12,7 @@ from .blinded_role_guard import (
     GrantValidationError,
     StaleGrantVersionError,
 )
+from .crc_query_ledger import LedgerPersistenceError
 from .pipeline import ClinicalTrialRagPipeline
 from .protocol_amend_vault import AmendmentValidationError
 
@@ -22,7 +23,7 @@ ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/v1/grants/update", "summary": "Optimistic-lock grant update (TRAP-26)"},
     {"method": "GET", "path": "/api/v1/protocols", "summary": "Inspect protocol amendments and effective snapshot"},
     {"method": "POST", "path": "/api/v1/amendments", "summary": "Ingest ethics-approved protocol amendment"},
-    {"method": "POST", "path": "/api/v1/ask", "summary": "Execute multi-turn blinded eligibility retrieval"},
+    {"method": "POST", "path": "/api/v1/ask", "summary": "Multi-item blinded eligibility retrieval with itemized checklist, delivery ACL gate and ledger retry"},
     {"method": "GET", "path": "/api/v1/audit/integrity", "summary": "Bidirectional ACL & ledger chain integrity audit"},
     {"method": "GET", "path": "/api/v1/ledger", "summary": "List persisted CRC query receipts"},
 ]
@@ -147,6 +148,9 @@ class ClinicalTrialRagRequestHandler(BaseHTTPRequestHandler):
                         {"error": f"Missing required fields: {', '.join(missing)}"},
                     )
                     return
+                itemize_flag = body.get("itemize", True)
+                if isinstance(itemize_flag, str):
+                    itemize_flag = itemize_flag.lower() in {"1", "true", "yes", "on"}
                 result = pipeline.ask_turn(
                     session_id=str(body["session_id"]),
                     protocol_id=str(body["protocol_id"]),
@@ -154,6 +158,7 @@ class ClinicalTrialRagRequestHandler(BaseHTTPRequestHandler):
                     user_id=str(body["user_id"]),
                     query=str(body["query"]),
                     asked_at=str(body["asked_at"]),
+                    itemize=bool(itemize_flag),
                 )
                 self._send_json(HTTPStatus.OK, result)
                 return
@@ -200,6 +205,17 @@ class ClinicalTrialRagRequestHandler(BaseHTTPRequestHandler):
                     "grant_id": exc.grant_id,
                     "expected_version": exc.expected_version,
                     "actual_version": exc.actual_version,
+                },
+            )
+        except LedgerPersistenceError as exc:
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {
+                    "error": str(exc),
+                    "error_code": "LEDGER_RECEIPT_PERSISTENCE_FAILED",
+                    "retryable": True,
+                    "attempts": exc.attempts,
+                    "session_id": body.get("session_id") if isinstance(body, dict) else None,
                 },
             )
         except (ValueError, json.JSONDecodeError, AmendmentValidationError, GrantValidationError) as exc:

@@ -323,6 +323,29 @@ class DialogCorefTrackerService:
     def get_history(self, session_id: str) -> tuple[DialogTurnRecord, ...]:
         return tuple(self._sessions.get(session_id, ()))
 
+    def discard_turn(self, session_id: str, turn_no: int) -> bool:
+        """Remove a tentative turn that was never durably recorded.
+
+        The orchestrator calls this only when the ledger receipt for ``turn_no``
+        could not be written after retries.  Rewinding the in-memory history and
+        turn counter guarantees the failed round never becomes the antecedent
+        basis for a later follow-up, and a retried question reuses the same turn
+        number.  Returns whether a record was removed.
+        """
+        history = self._sessions.get(session_id)
+        if not history:
+            self._turn_counters.pop(session_id, None)
+            return False
+        remaining = [record for record in history if record.turn_no != turn_no]
+        removed = len(remaining) != len(history)
+        if remaining:
+            self._sessions[session_id] = remaining
+            self._turn_counters[session_id] = max(record.turn_no for record in remaining)
+        else:
+            self._sessions.pop(session_id, None)
+            self._turn_counters.pop(session_id, None)
+        return removed
+
     def clear_session(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
         self._turn_counters.pop(session_id, None)

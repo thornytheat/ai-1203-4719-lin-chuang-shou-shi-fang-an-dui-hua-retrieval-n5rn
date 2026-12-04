@@ -5,16 +5,22 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from clinical_trial_rag.citation_expiry_check import CitationExpiryReport
 from clinical_trial_rag.evidence_brief_builder import EvidenceBrief
 
-from .contracts import LedgerExportSummary, LedgerIntegrityReport, QueryReceiptRecord
+from .contracts import (
+    LedgerExportSummary,
+    LedgerIntegrityReport,
+    LedgerPersistenceError,
+    QueryReceiptRecord,
+)
 
 GENESIS_HASH = "0" * 16
 
@@ -80,6 +86,10 @@ class CrcQueryLedgerService:
                 ON crc_query_receipts (protocol_id, site_id, decision_code);
                 """
             )
+            # Forward-compatible migration for itemized checklist payloads.
+            existing_columns = {row["name"] for row in conn.execute("PRAGMA table_info(crc_query_receipts)")}
+            if "itemized_json" not in existing_columns:
+                conn.execute("ALTER TABLE crc_query_receipts ADD COLUMN itemized_json TEXT")
 
     @staticmethod
     def _utc_now_iso() -> str:
@@ -98,11 +108,13 @@ class CrcQueryLedgerService:
         rewritten_query: str,
         config_hash: str,
         code_version: str,
+        itemized_payload: dict[str, Any] | None = None,
     ) -> QueryReceiptRecord:
         receipt_id = f"RCP-{uuid.uuid4().hex[:12].upper()}"
         recorded_at = self._utc_now_iso()
         citations_list = [item.to_dict() for item in brief.citations]
         expired_list = [item.to_dict() for item in expiry_report.expired_citations]
+        itemized_json = json.dumps(itemized_payload or {}, ensure_ascii=False) if itemized_payload is not None else None
 
         hash_payload = {
             "receipt_id": receipt_id,
@@ -122,6 +134,7 @@ class CrcQueryLedgerService:
             "refused": brief.refused,
             "citations": citations_list,
             "expired_citations": expired_list,
+            "itemized": itemized_payload or {},
         }
 
         with self._connect() as conn:
@@ -140,8 +153,8 @@ class CrcQueryLedgerService:
                     cache_key, cache_hit, refused, decision_code,
                     calibrated_confidence, ood_energy, answer_summary,
                     citations_json, expired_citations_json,
-                    prev_receipt_sha256, receipt_sha256, recorded_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    prev_receipt_sha256, receipt_sha256, recorded_at_utc, itemized_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     receipt_id,
@@ -170,9 +183,61 @@ class CrcQueryLedgerService:
                     prev_hash,
                     receipt_hash,
                     recorded_at,
+                    itemized_json,
                 ),
             )
         return self.get_receipt(receipt_id)  # type: ignore[return-value]
+
+    def append_receipt_with_retry(
+        self,
+        brief: EvidenceBrief,
+        expiry_report: CitationExpiryReport,
+        raw_query: str,
+        rewritten_query: str,
+        config_hash: str,
+        code_version: str,
+        itemized_payload: dict[str, Any] | None = None,
+        *,
+        max_attempts: int = 3,
+        backoff_base_seconds: float = 0.02,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> tuple[QueryReceiptRecord, dict[str, Any]]:
+        """Append a receipt with bounded retries for transient write failures.
+
+        The same fully-built brief is retried; callers must treat a terminal
+        :class:`LedgerPersistenceError` as "this turn was never written" and
+        roll back any in-memory dialog/pin state that subsequent turns rely on.
+        """
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be >= 1")
+        last_error: BaseException | None = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                record = self.append_receipt(
+                    brief=brief,
+                    expiry_report=expiry_report,
+                    raw_query=raw_query,
+                    rewritten_query=rewritten_query,
+                    config_hash=config_hash,
+                    code_version=code_version,
+                    itemized_payload=itemized_payload,
+                )
+                return record, {
+                    "attempts": attempt,
+                    "max_attempts": max_attempts,
+                    "retried": attempt > 1,
+                    "persisted": True,
+                }
+            except Exception as exc:  # noqa: BLE001 - retry boundary for any write fault
+                last_error = exc
+                if attempt >= max_attempts:
+                    break
+                sleep(backoff_base_seconds * attempt)
+        raise LedgerPersistenceError(
+            f"Ledger receipt append failed after {max_attempts} attempts: {last_error}",
+            attempts=max_attempts,
+            last_error=last_error,
+        ) from last_error
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> QueryReceiptRecord:
@@ -203,6 +268,11 @@ class CrcQueryLedgerService:
             prev_receipt_sha256=str(row["prev_receipt_sha256"]),
             receipt_sha256=str(row["receipt_sha256"]),
             recorded_at_utc=str(row["recorded_at_utc"]),
+            itemized_payload=(
+                json.loads(row["itemized_json"])
+                if "itemized_json" in row.keys() and row["itemized_json"]
+                else None
+            ),
         )
 
     def get_receipt(self, receipt_id: str) -> QueryReceiptRecord | None:
@@ -264,6 +334,7 @@ class CrcQueryLedgerService:
                 "refused": record.refused,
                 "citations": list(record.citations),
                 "expired_citations": list(record.expired_citations),
+                "itemized": record.itemized_payload or {},
             }
             recomputed = self._compute_receipt_hash(payload, expected_prev)
             if record.prev_receipt_sha256 != expected_prev or record.receipt_sha256 != recomputed:
